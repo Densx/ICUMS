@@ -1,0 +1,185 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>PDF → Excel Converter</title>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/2.14.305/pdf.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+  <style>
+    body {
+      font-family: "Segoe UI", Arial, sans-serif;
+      background: #f5f7fa;
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      height: 100vh;
+      margin: 0;
+    }
+    .container {
+      background: #fff;
+      padding: 30px;
+      border-radius: 12px;
+      box-shadow: 0 4px 12px rgba(0,0,0,0.1);
+      text-align: center;
+      width: 400px;
+    }
+    h2 {
+      margin-bottom: 10px;
+      color: #2c3e50;
+    }
+    p {
+      font-size: 14px;
+      color: #555;
+      margin-bottom: 20px;
+    }
+    input[type="file"] {
+      margin: 15px 0;
+    }
+    button {
+      background: #3498db;
+      color: white;
+      border: none;
+      padding: 10px 18px;
+      font-size: 15px;
+      border-radius: 6px;
+      cursor: pointer;
+      transition: background 0.3s;
+    }
+    button:hover {
+      background: #2980b9;
+    }
+    #status {
+      margin-top: 15px;
+      font-size: 13px;
+      color: #16a085;
+      min-height: 18px;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <h2>PDF → Excel Converter</h2>
+    <p>Upload a customs PDF and download as Excel (ICUMS format)</p>
+
+    <input type="file" id="pdfFile" accept="application/pdf" />
+    <br/>
+    <button onclick="convertPDF()">Convert to Excel</button>
+
+    <div id="status"></div>
+  </div>
+
+  <script>
+    const HEADERS = [
+      "*HS Code","*Item Description","*State of Goods","*Country of Origin Code","*CPC",
+      "*Zone Code","*Item Package Unit Code","*Item Package","Item Volume","*Item Gross Weight",
+      "*Item Net Weight","*Item Quantity","Supplement Unit Code","Supplement Unit Quantity 1",
+      "Supplement Unit Quantity 2","*Unit FOB FCY","*FOB FCY","Freight FCY","Insurance FCY","Other FCY",
+      "*Value Method Code","Previous Declaration No.","Previous Declaration Item No."
+    ];
+
+    async function convertPDF() {
+      const file = document.getElementById("pdfFile").files[0];
+      if (!file) return alert("Please select a PDF file");
+
+      document.getElementById("status").innerText = "⏳ Reading PDF...";
+
+      const arrayBuffer = await file.arrayBuffer();
+      const pdf = await pdfjsLib.getDocument({ data: arrayBuffer }).promise;
+
+      let textContent = "";
+      for (let i = 1; i <= pdf.numPages; i++) {
+        const page = await pdf.getPage(i);
+        const text = await page.getTextContent();
+        text.items.forEach(t => textContent += t.str + "\n");
+      }
+
+      document.getElementById("status").innerText = "🔍 Extracting data...";
+
+      const rows = [];
+      const boeMatch = textContent.match(/Bill of Entry\(BOE\) No\s*:\s*([\d/]+)/);
+      const boeNumber = boeMatch ? boeMatch[1].trim() : "-";
+
+      const rateMatch = textContent.match(/Rate of Xchange\s*([\d.]+)/i);
+      const rateX = rateMatch ? parseFloat(rateMatch[1]) : 1.0;
+
+      const itemPattern = /(\d{4})\s+(\d{10})/g;
+      let m;
+      while ((m = itemPattern.exec(textContent)) !== null) {
+        const itemNo = m[1];
+        const hs = m[2];
+        const row = Array(HEADERS.length).fill("-");
+
+        row[0] = hs;
+
+        // Description
+        const descMatch = new RegExp(itemNo + "\\s+" + hs + "\\s*\\n(.+)");
+        const desc = textContent.match(descMatch);
+        if (desc) {
+          const d = desc[1].trim();
+          row[1] = d;
+          row[2] = d.toUpperCase().includes("USED") ? "02" : "01";
+        } else {
+          row[2] = "01";
+        }
+
+        // Fixed fields
+        row[3] = "CN";
+        row[4] = "47D01";
+        row[5] = "GEN";
+
+        // Quantity & unit
+        const qmatch = textContent.match(/Quantity & unit\s*:\s*([\d,.\-]+)\s+([A-Z]+)/i);
+        if (qmatch) {
+          const qty = qmatch[1].replace(/,/g, "");
+          const unit = qmatch[2];
+          row[6] = unit;
+          row[7] = qty;
+          row[8] = qty;
+          row[11] = qty;
+        }
+
+        // Supplement = 0
+        row[12] = row[13] = row[14] = "0";
+
+        // Gross & Net
+        const gross = textContent.match(/Gross Wt kg\s*([\d,.\-]+)/);
+        const net = textContent.match(/Net Wt kg\s*([\d,.\-]+)/);
+        const grossWt = gross ? parseFloat(gross[1].replace(/,/g, "")) : 0;
+        const netWt = net ? parseFloat(net[1].replace(/,/g, "")) : 0;
+        row[9] = grossWt;
+        row[10] = netWt;
+
+        // Ncy values
+        const fobNcy = parseFloat((textContent.match(/FOB Ncy.*?([\d,.\-]+)/i)||[,"0"])[1].replace(/,/g, ""));
+        const freightNcy = parseFloat((textContent.match(/Freight Ncy\s*([\d,.\-]+)/i)||[,"0"])[1].replace(/,/g, ""));
+        const insuranceNcy = parseFloat((textContent.match(/Insurance Ncy\s*([\d,.\-]+)/i)||[,"0"])[1].replace(/,/g, ""));
+
+        const fobFcy = +(fobNcy / rateX).toFixed(2);
+        const freightFcy = +(freightNcy / rateX).toFixed(2);
+        const insuranceFcy = +(insuranceNcy / rateX).toFixed(2);
+
+        row[16] = netWt ? +(fobFcy / netWt).toFixed(4) : 0;
+        row[17] = fobFcy;
+        row[18] = freightFcy;
+        row[19] = insuranceFcy;
+
+        row[20] = "1"; // Value method
+        row[21] = boeNumber;
+        row[22] = itemNo;
+
+        rows.push(row);
+      }
+
+      document.getElementById("status").innerText = "💾 Generating Excel...";
+
+      // Export to Excel
+      const wb = XLSX.utils.book_new();
+      const ws = XLSX.utils.aoa_to_sheet([HEADERS, ...rows]);
+      XLSX.utils.book_append_sheet(wb, ws, "Items");
+      XLSX.writeFile(wb, "Sample_Extracted_Items.xlsx");
+
+      document.getElementById("status").innerText = "✅ Done! Excel downloaded.";
+    }
+  </script>
+</body>
+</html>
